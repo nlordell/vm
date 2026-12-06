@@ -1,6 +1,7 @@
 .POSIX:
 
 SWIFTC   ?= swiftc
+SWIFT    ?= swift
 CODESIGN ?= codesign
 SCDOC    ?= scdoc
 
@@ -15,9 +16,14 @@ build/bin/vm: vm.swift vm.entitlements
 	@ $(SWIFTC) $(SWIFTFLAGS) vm.swift -o $@
 	@ $(CODESIGN) --sign $(IDENTITY) --entitlements vm.entitlements $@
 
+.PHONY: fmt
+fmt: vm.swift
+	@ $(SWIFT) format lint -s $^
+	@ $(SWIFT) format -i $^
+
 build/man/man1/vm.1: vm.1.scd
 	@ mkdir -p $(@D)
-	@ scdoc <$< >$@
+	@ $(SCDOC) <$< >$@
 
 .PHONY: clean
 clean:
