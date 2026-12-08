@@ -18,8 +18,8 @@ build/bin/vm: vm.swift vm.entitlements
 
 .PHONY: fmt
 fmt: vm.swift
-	@ $(SWIFT) format lint -s $^
 	@ $(SWIFT) format -i $^
+	@ $(SWIFT) format lint -s $^
 
 build/man/man1/vm.1: vm.1.scd
 	@ mkdir -p $(@D)
