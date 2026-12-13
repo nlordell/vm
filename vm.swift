@@ -28,7 +28,7 @@ struct Options {
   var network: Network
   var disk: URL
 
-  static func parseOrExit() -> Options {
+  static func parse() -> Options {
     var attach = false
     var cpus = 2
     var memory: UInt64 = 2048
@@ -100,11 +100,10 @@ struct Options {
     guard let fd = Int32(arg), fd > STDERR_FILENO else {
       return nil
     }
-    // The file descriptor must be an inherited datagram socket.
-    // TODO: try a closed fd and a regular file without this check, see how
-    // VZ reports them, and drop the check if its errors are clear enough:
-    //   vm -s 7 debian.raw              (fd 7 is closed)
-    //   vm -s 5 debian.raw 5>/tmp/x     (fd 5 is a regular file)
+
+    // The file descriptor must be an inherited datagram socket, otherwise
+    // creating the network device attachment will throw an Objective-C
+    // exception which we cannot catch and handle.
     var type: Int32 = 0
     var length = socklen_t(MemoryLayout<Int32>.size)
     guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0, type == SOCK_DGRAM else {
@@ -115,28 +114,202 @@ struct Options {
   }
 }
 
-func macAddress(for path: String) -> VZMACAddress {
-  let digest = Array(SHA256.hash(data: Data(path.utf8)))
-  let text = String(format: "52:54:00:%02x:%02x:%02x", digest[0], digest[1], digest[2])
-  return VZMACAddress(string: text)!
+private final class Terminal {
+  var previous: termios? = nil
+
+  func attach() -> Bool {
+    if isatty(STDIN_FILENO) != 1 {
+      return true
+    }
+    if tcgetpgrp(STDIN_FILENO) != getpgrp() {
+      return false
+    }
+    var t = termios()
+    tcgetattr(STDIN_FILENO, &t)
+    self.previous = t
+    cfmakeraw(&t)
+    tcsetattr(STDIN_FILENO, TCSANOW, &t)
+    return true
+  }
+
+  func detach() {
+    if var t = self.previous {
+      tcsetattr(STDIN_FILENO, TCSANOW, &t)
+      self.previous = nil
+    }
+  }
 }
 
-private func main() {
-  let options = Options.parseOrExit()
+private final class Delegate: NSObject, VZVirtualMachineDelegate {
+  let terminal: Terminal
 
-  print("attach:  \(options.attach)")
-  print("cpus:    \(options.cpus)")
-  print("memory:  \(options.memory)M")
+  init(_ terminal: Terminal) {
+    self.terminal = terminal
+  }
+
+  func guestDidStop(_ vm: VZVirtualMachine) {
+    self.terminal.detach()
+    exit(EXIT_SUCCESS)
+  }
+
+  func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
+    self.terminal.detach()
+    die("the VM stopped with an error: \(error.localizedDescription)")
+  }
+}
+
+private final class Signals {
+  let terminal: Terminal
+  let vm: VZVirtualMachine
+  var stopRequested: Bool
+  var sources: [DispatchSourceSignal]
+
+  init(_ terminal: Terminal, _ vm: VZVirtualMachine) {
+    self.terminal = terminal
+    self.vm = vm
+    self.stopRequested = false
+    self.sources = []
+  }
+
+  func register(_ attach: Bool) {
+    for sig in [SIGINT, SIGHUP] {
+      self.setHandler(sig) { if $0 { return nil } else { return self.stop } }
+    }
+
+    self.setHandler(SIGTERM) { _ in self.stop }
+    if attach {
+      self.setHandler(SIGPIPE) { _ in
+        return { let _ = self.requestStop() }
+      }
+    }
+  }
+
+  private func setHandler(_ sig: Int32, selectHandler: (Bool) -> (() -> Void)?) {
+    let previous = signal(sig, SIG_IGN)
+    let wasIgnored = unsafeBitCast(previous, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self)
+
+    if let handler = selectHandler(wasIgnored) {
+      let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+      source.setEventHandler(handler: handler)
+      source.resume()
+      self.sources.append(source)
+    }
+  }
+
+  private func requestStop() -> Bool {
+    if !self.stopRequested && self.vm.canRequestStop {
+      stopRequested = true
+      let ok: Void? = try? vm.requestStop()
+      return ok != nil
+    } else {
+      return false
+    }
+  }
+
+  private func stop() {
+    if !self.requestStop() {
+      vm.stop { _ in
+        self.terminal.detach()
+        exit(EXIT_SUCCESS)
+      }
+    }
+  }
+}
+
+private func makeConfiguration(_ options: Options) -> VZVirtualMachineConfiguration {
+  let config = VZVirtualMachineConfiguration()
+
+  config.cpuCount = options.cpus
+  config.memorySize = options.memory << 20
+  config.platform = VZGenericPlatformConfiguration()
+
+  do {
+    let disk = try VZDiskImageStorageDeviceAttachment(
+      url: options.disk, readOnly: false, cachingMode: .cached, synchronizationMode: .full)
+    config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+  } catch {
+    die("failed to attach disk: \(error.localizedDescription)")
+  }
+
+  let nvram = options.disk.appendingPathExtension("nvram")
+  let bootLoader = VZEFIBootLoader()
+  if FileManager.default.fileExists(atPath: nvram.path) {
+    bootLoader.variableStore = VZEFIVariableStore(url: nvram)
+  } else {
+    do {
+      bootLoader.variableStore = try VZEFIVariableStore(creatingVariableStoreAt: nvram)
+    } catch {
+      die("failed to create NVRAM store: \(error.localizedDescription)")
+    }
+  }
+  config.bootLoader = bootLoader
+
+  let attachment: VZNetworkDeviceAttachment?
   switch options.network {
   case .none:
-    print("network: none")
+    attachment = nil
   case .nat:
-    print("network: NAT")
+    attachment = VZNATNetworkDeviceAttachment()
   case .socket(let fd):
-    print("network: socket(\(fd))")
+    attachment = VZFileHandleNetworkDeviceAttachment(
+      fileHandle: FileHandle(fileDescriptor: fd, closeOnDealloc: true))
   }
-  print("disk:    \(options.disk)")
-  print("mac:     \(macAddress(for: options.disk.path))")
+  if let attachment {
+    let digest = Array(SHA256.hash(data: Data(options.disk.path.utf8)))
+    let text = String(format: "52:54:00:%02x:%02x:%02x", digest[0], digest[1], digest[2])
+    let macAddress = VZMACAddress(string: text)!
+
+    let nic = VZVirtioNetworkDeviceConfiguration()
+    nic.attachment = attachment
+    nic.macAddress = macAddress
+    config.networkDevices = [nic]
+  }
+
+  if options.attach {
+    let console = VZVirtioConsoleDeviceSerialPortConfiguration()
+    console.attachment = VZFileHandleSerialPortAttachment(
+      fileHandleForReading: FileHandle.standardInput,
+      fileHandleForWriting: FileHandle.standardOutput)
+    config.serialPorts = [console]
+  }
+
+  config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+
+  do {
+    try config.validate()
+  } catch {
+    die("invalid VM configuration: \(error.localizedDescription)")
+  }
+  return config
 }
 
-main()
+func main(_ options: Options) {
+  let config = makeConfiguration(options)
+
+  let terminal = Terminal()
+  let delegate = Delegate(terminal)
+
+  let vm = VZVirtualMachine(configuration: config)
+  vm.delegate = delegate
+
+  let signals = Signals(terminal, vm)
+  signals.register(options.attach)
+
+  if options.attach && !terminal.attach() {
+    die("-a cannot run as a background job")
+  }
+
+  vm.start { result in
+    if case .failure(let error) = result {
+      terminal.detach()
+      die("failed to start VM: \(error.localizedDescription)")
+    }
+  }
+
+  withExtendedLifetime((vm, delegate, signals)) {
+    dispatchMain()
+  }
+}
+
+let options = Options.parse()
+main(options)
