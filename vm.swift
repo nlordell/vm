@@ -172,11 +172,25 @@ private final class Signals {
   }
 
   func register(_ attach: Bool) {
+    // SIGINT and SIGHUP handlers are only installed in case they weren't
+    // already ignored:
+    // - SIGINT is ignored for background jobs, so Ctrl-C does not stop them
+    // - SIGHUP is ignored for programs started with `nohup` so that they
+    //   outlive their shell as intended
     for sig in [SIGINT, SIGHUP] {
-      self.setHandler(sig) { if $0 { return nil } else { return self.stop } }
+      self.setHandler(sig) { wasIgnored in
+        if wasIgnored { return nil } else { return self.stop }
+      }
     }
 
     self.setHandler(SIGTERM) { _ in self.stop }
+
+    // When attached, add an additional SIGPIPE handlers, so that if we run
+    // `vm | thing` and `thing` closes the pipe, we request a graceful shutdown
+    // of the guest. Note that, unlike our other handlers, we do not force
+    // shutdown on multiple SIGPIPE signals as every write will trigger one.
+    // That does imply that if the pipe closes and the VM does not shutdown an
+    // additional SIGKILL is needed to forcefully stop the VM.
     if attach {
       self.setHandler(SIGPIPE) { _ in
         return { let _ = self.requestStop() }
