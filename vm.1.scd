@@ -62,7 +62,7 @@ screen -r debian                        # attach
 A Linux guest needs *console=hvc0* on its kernel command line, as the last
 *console=* option. Without it, the virtual machine will have no output despite
 the attached console. Some guests, such as Debian's cloud images, wait at first
-boot for user input for its setup, which cause it to appear to hang without
+boot for user input for its setup, which causes it to appear to hang without
 customizing the image to include the required *console=hvc0* kernel argument.
 
 # BACKGROUND
@@ -86,7 +86,8 @@ To stop a VM, power it off from inside the guest, or send SIGTERM to the *vm*
 process. The first SIGTERM, SIGINT or SIGHUP asks the guest to shut down, like
 pressing its power button; a second one forcefully stops the VM at once, which
 can cause data loss. With *-a* and when standard output is a pipe and its
-reader exits, the guest is asked to shut down the same way.
+reader exits, or with *-s* _fd_ and its socket's peer closes, then the guest is
+asked to shut down the same way.
 
 # NETWORK
 

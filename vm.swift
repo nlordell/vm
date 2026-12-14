@@ -6,7 +6,7 @@ import Foundation
 import Virtualization
 
 private func usage() {
-  fputs("usage: vm create [-a] [-c cpus] [-m memory] [-n | -s fd] disk\n", stdout)
+  fputs("usage: vm [-a] [-c cpus] [-m memory] [-n | -s fd] disk\n", stdout)
   exit(EXIT_SUCCESS)
 }
 
@@ -49,7 +49,7 @@ struct Options {
         usage()
       case "m":
         guard let m = parseMemorySize(arg) else {
-          die("invalid memory size: \(arg)")
+          die("invalid memory size: \(arg)", exit: EX_USAGE)
         }
         memory = m
       case "n":
@@ -171,7 +171,7 @@ private final class Signals {
     self.sources = []
   }
 
-  func register(_ attach: Bool) {
+  func register() {
     // SIGINT and SIGHUP handlers are only installed in case they weren't
     // already ignored:
     // - SIGINT is ignored for background jobs, so Ctrl-C does not stop them
@@ -185,16 +185,14 @@ private final class Signals {
 
     self.setHandler(SIGTERM) { _ in self.stop }
 
-    // When attached, add an additional SIGPIPE handlers, so that if we run
-    // `vm | thing` and `thing` closes the pipe, we request a graceful shutdown
-    // of the guest. Note that, unlike our other handlers, we do not force
-    // shutdown on multiple SIGPIPE signals as every write will trigger one.
-    // That does imply that if the pipe closes and the VM does not shutdown an
-    // additional SIGKILL is needed to forcefully stop the VM.
-    if attach {
-      self.setHandler(SIGPIPE) { _ in
-        return { let _ = self.requestStop() }
-      }
+    // SIGPIPE means the other end of something we write to is gone: the
+    // console's reader (`vm -a disk | thing`), or the network socket's peer
+    // with -s. Request a graceful shutdown instead of dying mid-write. Unlike
+    // the other handlers, repeated SIGPIPEs never force a stop, since every
+    // further write raises one; an additional SIGTERM is needed to forcefully
+    // stop the VM in that case.
+    self.setHandler(SIGPIPE) { _ in
+      return { let _ = self.requestStop() }
     }
   }
 
@@ -307,7 +305,7 @@ func main(_ options: Options) {
   vm.delegate = delegate
 
   let signals = Signals(terminal, vm)
-  signals.register(options.attach)
+  signals.register()
 
   if options.attach && !terminal.attach() {
     die("-a cannot run as a background job")
